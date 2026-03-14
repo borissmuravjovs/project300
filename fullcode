@@ -1,0 +1,257 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_SGP30.h>
+#include <Adafruit_BME280.h>
+#include <math.h>
+
+// ===== OLED =====
+#define W 128
+#define H 64
+#define OLED_RESET -1
+#define OLED_ADDR 0x3C
+#define TOP_OFFSET 7  // move text below yellow area
+
+Adafruit_SSD1306 display(W, H, &Wire, OLED_RESET);
+
+// ===== Sensors =====
+Adafruit_SGP30 sgp;
+Adafruit_BME280 bme;
+bool haveBME = false;
+
+// ===== Pins =====
+const int LED_PWR = 2;
+const int LED_ERR = 3;
+
+const int BTN_NXT = 6;
+const int BTN_OK  = 7;
+const int BTN_PRV = 8;
+const int BTN_PWR = 9;
+
+const int PELTIER_PIN = 4;
+
+// ===== PWM (ESP32) =====
+const int PWM_CH = 0;
+const int PWM_FREQ = 2000;
+const int PWM_RES = 8;
+
+// ===== State =====
+bool systemOn = true;
+bool editSet = false;
+uint8_t screen = 0;   // 0=AIR, 1=TEMP, 2=ERR
+
+// ===== Timing =====
+uint32_t tMeasure = 0;
+uint32_t tBtn = 0;
+const uint32_t DB = 170;
+
+// ===== Control settings =====
+float setTemp = 5.0;
+float hyst = 0.5;   // <<< hysteresis now 0.5°C
+
+uint16_t limCO2 = 2000;
+uint16_t limVOC = 600;
+
+// ===== Readings =====
+float T = NAN, RH = NAN;
+uint16_t CO2 = 0, VOC = 0;
+uint16_t warmup = 15;
+
+// ===== Errors =====
+bool errSGP=false, errGas=false, errTemp=false, err=false;
+
+// ===== Peltier state =====
+uint8_t peltierState = 0;
+
+// ===== Helpers =====
+bool pressed(int pin){ return digitalRead(pin)==LOW; }
+
+void pwmWrite(uint8_t val){
+  ledcWrite(PWM_CH, val);
+}
+
+// ===== Quiet hysteresis control =====
+void controlPeltier(){
+  if(!systemOn || !haveBME || isnan(T)){
+    peltierState = 0;
+    pwmWrite(0);
+    return;
+  }
+
+  float upper = setTemp + hyst;
+  float lower = setTemp - hyst;
+
+  if(T > upper)      peltierState = 255;
+  else if(T < lower) peltierState = 0;
+
+  pwmWrite(peltierState);
+}
+
+// ===== Buttons =====
+void handleButtons(){
+  if(millis()-tBtn < DB) return;
+
+  if(pressed(BTN_PWR)){
+    tBtn = millis();
+    systemOn = !systemOn;
+    if(!systemOn){
+      pwmWrite(0);
+      editSet=false;
+    }
+    return;
+  }
+
+  if(!systemOn) return;
+
+  if(editSet){
+    if(pressed(BTN_NXT)){ setTemp -= 0.5; tBtn=millis(); }
+    if(pressed(BTN_PRV)){ setTemp += 0.5; tBtn=millis(); }
+    if(pressed(BTN_OK)){ editSet=false; tBtn=millis(); }
+    return;
+  }
+
+  if(pressed(BTN_NXT)){ screen=(screen+1)%3; tBtn=millis(); }
+  if(pressed(BTN_PRV)){ screen=(screen==0?2:screen-1); tBtn=millis(); }
+  if(pressed(BTN_OK) && screen==1){ editSet=true; tBtn=millis(); }
+}
+
+// ===== Read sensors =====
+void readSensors(){
+  if(millis()-tMeasure < 1000) return;
+  tMeasure += 1000;
+
+  if(haveBME){
+    T = bme.readTemperature();
+    RH = bme.readHumidity();
+  }
+
+  bool ok = sgp.IAQmeasure();
+  if(ok){
+    if(warmup>0) warmup--;
+    CO2 = sgp.eCO2;
+    VOC = sgp.TVOC;
+  }
+
+  errSGP = !ok;
+  errGas = ok && (CO2>limCO2 || VOC>limVOC);
+  errTemp = haveBME && T > (setTemp+6);
+  err = errSGP || errGas || errTemp;
+
+  controlPeltier();
+}
+
+// ===== LEDs =====
+void updateLEDs(){
+  digitalWrite(LED_PWR, systemOn);
+  digitalWrite(LED_ERR, err);
+}
+
+// ===== Display helpers =====
+void line(int y, String s){
+  display.setTextSize(1);
+  display.setCursor(0, y + TOP_OFFSET);
+  display.print(s);
+}
+
+void bigCenter(String s, int y){
+  display.setTextSize(2);
+  int16_t x1,y1; uint16_t w,h;
+  display.getTextBounds(s,0,0,&x1,&y1,&w,&h);
+  display.setCursor((W-w)/2, y + TOP_OFFSET);
+  display.print(s);
+}
+
+// ===== Screens =====
+void draw(){
+  display.clearDisplay();
+
+  if(!systemOn){
+    line(0,"OFF");
+    line(16,"B4=ON");
+    display.display();
+    return;
+  }
+
+  // ---- AIR ----
+  if(screen==0){
+    line(0,"AIR");
+    line(14,"CO2 "+String(CO2));
+    line(26,"VOC "+String(VOC));
+    line(42,"B1>N  B3<P");
+  }
+
+  // ---- TEMP ----
+  else if(screen==1){
+    if(!editSet){
+      line(0,"TEMP");
+      line(14,"NOW "+String(T,1)+"C");
+      line(26,"SET "+String(setTemp,1)+"C");
+      line(38,"RH  "+String(RH,0)+"%");
+      line(50,"PLT "+String(peltierState?"ON":"OFF"));
+    }
+    else{
+      line(0,"SET TEMP");
+      line(12,"B1-  B3+");
+      line(22,"B2=SAVE");
+      bigCenter(String(setTemp,1)+"C",30);
+    }
+  }
+
+  // ---- ERR ----
+  else{
+    line(0,"ERR");
+    int y=14;
+
+    if(warmup>0){
+      line(y,"WU "+String(warmup)+"s");
+      y+=12;
+    }
+
+    if(!err) line(y,"OK");
+    else{
+      if(errSGP){ line(y,"SGP FAIL"); y+=12; }
+      if(errGas){ line(y,"GAS HIGH"); y+=12; }
+      if(errTemp){ line(y,"TEMP HIGH"); y+=12; }
+    }
+
+    line(40,"CO2 "+String(CO2));
+    line(50,"T "+String(T,1)+"/"+String(setTemp,1));
+  }
+
+  display.display();
+}
+
+// ===== Setup =====
+void setup(){
+  Wire.begin(A4,A5);
+  Serial.begin(115200);
+
+  pinMode(LED_PWR,OUTPUT);
+  pinMode(LED_ERR,OUTPUT);
+
+  pinMode(BTN_NXT,INPUT_PULLUP);
+  pinMode(BTN_OK,INPUT_PULLUP);
+  pinMode(BTN_PRV,INPUT_PULLUP);
+  pinMode(BTN_PWR,INPUT_PULLUP);
+
+  ledcSetup(PWM_CH,PWM_FREQ,PWM_RES);
+  ledcAttachPin(PELTIER_PIN,PWM_CH);
+  pwmWrite(0);
+
+  display.begin(SSD1306_SWITCHCAPVCC,OLED_ADDR);
+  display.setTextColor(SSD1306_WHITE);
+
+  if(sgp.begin()) sgp.IAQinit();
+  haveBME = bme.begin(0x76) || bme.begin(0x77);
+
+  tMeasure = millis();
+}
+
+// ===== Loop =====
+void loop(){
+  handleButtons();
+  readSensors();
+  updateLEDs();
+  draw();
+}
+
